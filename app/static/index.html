@@ -132,6 +132,28 @@
   .run-meta { font-size: 12.5px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; }
   .run-meta code { background: #eef2f8; padding: 1px 6px; border-radius: 5px; font-size: 11.5px; }
 
+  /* 回声地址解析状态面板 */
+  .res-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 720px) { .res-grid { grid-template-columns: 1fr; } }
+  .res-row { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: #fcfdff; }
+  .res-row.old { border-left: 4px solid var(--old); }
+  .res-row.new { border-left: 4px solid var(--new); }
+  .res-head { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13px; margin-bottom: 6px; }
+  .res-head .res-dot { width: 9px; height: 9px; border-radius: 50%; background: #94a3b8; flex: 0 0 auto; }
+  .res-head .res-dot.ok { background: #34d399; box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
+  .res-head .res-dot.sticky { background: #f59e0b; box-shadow: 0 0 0 3px rgba(245,158,11,.18); }
+  .res-head .res-dot.bad { background: #f87171; box-shadow: 0 0 0 3px rgba(248,113,113,.18); }
+  .res-addr { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px; font-weight: 700; color: #0f1f33; word-break: break-all; }
+  .res-addr .arrow { color: var(--muted); font-weight: 500; margin: 0 4px; }
+  .res-meta { font-size: 11.5px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
+  .res-meta code { background: #eef2f8; padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+  .res-err { font-size: 11.5px; color: #b91c1c; margin-top: 4px; word-break: break-all; }
+  .res-flag { display: inline-block; margin-left: auto; font-size: 10.5px; font-weight: 700;
+    padding: 2px 7px; border-radius: 999px; }
+  .res-flag.changed { background: var(--warn-soft); color: var(--warn); }
+  .res-flag.stable { background: var(--ok-soft); color: var(--ok); }
+
   /* 结论横幅 */
   .verdict { border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; border: 1px solid; }
   .verdict.confirmed { background: linear-gradient(120deg, #e9f8f2, #f2fbf7); border-color: #aee3d2; }
@@ -350,6 +372,28 @@
         </div>
         <div class="spacer" style="flex:1"></div>
         <span id="runHint" style="font-size:12px;color:var(--muted)"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-h">🔁 回声端地址自动刷新 <span class="tag">转发器按间隔重解析 DNS · 失败粘滞最近成功地址 · 换址后同轮探测自动恢复</span></div>
+      <div class="card-b">
+        <div class="res-grid" id="resGrid">
+          <div class="res-row old" id="resOld">
+            <div class="res-head"><span class="res-dot" id="resOldDot"></span>旧路转发器 fwd-old
+              <span class="res-flag stable" id="resOldFlag">解析中</span></div>
+            <div class="res-addr" id="resOldAddr">echo → —</div>
+            <div class="res-meta" id="resOldMeta">等待转发器状态…</div>
+            <div class="res-err" id="resOldErr" style="display:none"></div>
+          </div>
+          <div class="res-row new" id="resNew">
+            <div class="res-head"><span class="res-dot" id="resNewDot"></span>新路转发器 fwd-new
+              <span class="res-flag stable" id="resNewFlag">解析中</span></div>
+            <div class="res-addr" id="resNewAddr">echo → —</div>
+            <div class="res-meta" id="resNewMeta">等待转发器状态…</div>
+            <div class="res-err" id="resNewErr" style="display:none"></div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -877,6 +921,60 @@ function renderEvents(run) {
   if (atBottom) ul.scrollTop = ul.scrollHeight;
 }
 
+/* ============================== 回声地址解析状态 ============================== */
+function renderResRow(prefix, payload) {
+  const dot = $(`res${prefix}Dot`);
+  const flag = $(`res${prefix}Flag`);
+  const addr = $(`res${prefix}Addr`);
+  const meta = $(`res${prefix}Meta`);
+  const errBox = $(`res${prefix}Err`);
+  if (!payload || payload.ok === false || !payload.resolution) {
+    dot.className = "res-dot bad";
+    flag.className = "res-flag stable";
+    flag.textContent = "控制面不可达";
+    addr.textContent = "echo → 状态未知";
+    meta.textContent = "转发器控制端口暂不可达（不影响已在跑的演练）";
+    errBox.style.display = payload && payload.error ? "block" : "none";
+    errBox.textContent = payload && payload.error ? payload.error : "";
+    return;
+  }
+  const r = payload.resolution;
+  errBox.style.display = r.last_error ? "block" : "none";
+  errBox.textContent = r.last_error || "";
+  // 最近一轮解析失败但仍有粘滞地址 → 琥珀；否则绿色。
+  dot.className = "res-dot " + (r.last_error ? "sticky" : "ok");
+  if (r.change_count > 0) {
+    flag.className = "res-flag changed";
+    flag.textContent = `已换址 ${r.change_count} 次`;
+  } else {
+    flag.className = "res-flag stable";
+    flag.textContent = "地址稳定";
+  }
+  addr.innerHTML = `echo <span class="arrow">→</span> ${esc(r.current || "—")}`;
+  const known = (r.known_addrs || []).join(", ");
+  const fwd = Object.entries(r.forwarded_by_addr || {})
+    .map(([a, n]) => `${a}×${n}`).join("，");
+  addr.title = `已知回声地址：${known || "—"}\n各地址实际转发笔数：${fwd || "—"}`;
+  let lines = [`刷新间隔 <code>${r.interval_s}s</code> · 解析成功 ${r.resolve_success} / 失败 ${r.resolve_failures}`];
+  if (r.last_change) {
+    lines.push(`最近换址 ${esc(r.last_change.at_wall)}：<code>${esc(r.last_change.from || "?")}</code> → <code>${esc(r.last_change.to || "?")}</code>`);
+  } else if (r.last_success_ago_ms != null) {
+    lines.push(`最近成功解析 ${(r.last_success_ago_ms / 1000).toFixed(1)}s 前`);
+  }
+  if (fwd) lines.push(`转发计数：${esc(fwd)}`);
+  meta.innerHTML = lines.join("<br>");
+}
+
+async function pollForwarderStatus() {
+  try {
+    const r = await fetch("/api/forwarder_status", { cache: "no-store" });
+    if (!r.ok) return;
+    const data = await r.json();
+    renderResRow("Old", data.old);
+    renderResRow("New", data.new);
+  } catch (e) { /* 下一轮重试 */ }
+}
+
 /* ============================== 启动恢复 ============================== */
 $("logToggle").addEventListener("click", () => {
   const card = document.querySelector(".details.log-card");
@@ -887,6 +985,8 @@ $("logToggle").addEventListener("click", () => {
 
 (async function init() {
   await checkHealth();
+  pollForwarderStatus();
+  setInterval(pollForwarderStatus, 2000);
   try {
     DEFAULTS = await (await fetch("/api/defaults")).json();
   } catch (e) { /* 场景按钮稍后再试 */ }

@@ -1,0 +1,59 @@
+============================================================
+证据：回声端地址刷新专项验收（2026-12-07，本工作区沙箱）
+命令：python3 scripts/address_watch_check.py（系统 Python 3.11，纯标准库+app 模块）
+覆盖：周期重解析/可配间隔/解析超时/失败粘滞 last-good/IPv4 挑选/
+      新址切换不重发/旧址在途回包按原编号转回/控制 HTTP 与 kick
+============================================================
+== 回声端地址刷新专项验收 ==
+  [PASS] pick_echo_addr 优先 IPv4 且保持顺序
+  [PASS] pick_echo_addr 空结果返回 None
+  旧址回声 ('127.0.0.1', 42370) / 新址回声 ('127.0.0.2', 35841)
+[fwd-old] relay socket up, echo=echo-cutover:42370 current=None known=[]
+  [PASS] 首次解析 current=旧址 — 127.0.0.1:42370
+  [PASS] known 含旧址
+[fwd-old] forward seq=1 -> echo 127.0.0.1:42370
+[fwd-old] relay reply seq=1 -> ('127.0.0.1', 56810)
+  [PASS] #1 经转发器到旧址并收到回包
+  [PASS] 旧址回声收到 #1（1 个数据报） — 1
+  [PASS] 转发计数按地址分桶记录旧址 1 笔 — {'127.0.0.1:42370': 1}
+  [PASS] 解析失败计 failure
+  [PASS] 失败后 current 仍粘滞旧址
+  [PASS] last_error 已记录且提示继续使用旧地址 — DNS 解析失败 gaierror: [Errno -2] scripted DNS failure；按最近一次成功地址 127.0.0.1:42370 继续发包
+[fwd-old] forward seq=2 -> echo 127.0.0.1:42370
+[fwd-old] relay reply seq=2 -> ('127.0.0.1', 56810)
+  [PASS] DNS 失败期间 #2 仍按旧址发包并成功
+  [PASS] 旧址回声累计收到 #1/#2
+  [PASS] 慢解析在超时阈值附近返回（<1.2s） — 0.35s
+  [PASS] 超时计 failure 且 current 不变 — failures=2 current=127.0.0.1:42370
+[fwd-old] forward seq=3 -> echo 127.0.0.1:42370
+[fwd-old] relay reply seq=3 -> ('127.0.0.1', 56810)
+  [PASS] 慢 DNS 期间 #3 照常发往旧址并成功
+  [PASS] 旧址回声累计收到 3 个探测
+  [PASS] 解析到新址后 current=新址 — 127.0.0.2:35841
+  [PASS] change_count=1 且 last_change 记录 old→new — {'at_wall': '2026-12-07 10:56:21', 'from': '127.0.0.1:42370', 'to': '127.0.0.2:35841', 'change_no': 1}
+  [PASS] known 同时保留旧址与新址 — ['127.0.0.1:42370', '127.0.0.2:35841']
+[fwd-old] forward seq=4 -> echo 127.0.0.2:35841
+[fwd-old] relay reply seq=4 -> ('127.0.0.1', 56810)
+  [PASS] #4 经新址回声成功回包
+  [PASS] 新址回声恰好收到 #4（1 个） — 1
+  [PASS] 旧址在切换后未再收到任何探测（无重发/无回退） — old received=3
+  [PASS] 转发分桶：旧址 3、新址 1 — {'127.0.0.1:42370': 3, '127.0.0.2:35841': 1}
+  [PASS] 转发器 forwarded 计数=4（每笔恰好一次） — 4
+[fwd-old] forward seq=5 -> echo 127.0.0.1:42370
+[fwd-old] relay reply seq=5 -> ('127.0.0.1', 56810)
+  [PASS] 旧址延迟在途回包 #5 换址后仍按原编号转回 — rtt_after_switch=0.45s
+  [PASS] #5 被计为已中继回包且无 orphan — {'probes': 5, 'forwarded': 5, 'replies_relayed': 5, 'delayed_relayed': 0, 'dropped': 0, 'orphan_replies': 0, 'unknown_source_replies': 0, 'drop_first_n_seen': 0}
+  [PASS] 旧址共收到 4 个探测（#1/#2/#3/#5），新址仍只有 #4 — old=4 new=1
+  [PASS] GET /health 200 且内嵌 resolution — 127.0.0.2:35841
+  [PASS] GET /resolution 200
+[fwd-old] resolve interval -> 0.5s
+  [PASS] POST /resolution-config interval=0.5 → 200 — status=200
+  [PASS] 非法 interval=0 → 400 — status=400
+[fwd-old] manual resolve -> current=127.0.0.2:35841 changes=3
+  [PASS] POST /resolve 立即刷新 → 200 且解析计数增加 — status=200 calls 6->7
+  [PASS] 周期刷新任务按可配间隔自动重解析 — calls 7->9
+  [PASS] kick() 可立即触发一轮刷新 — calls 9->10
+
+================================================================
+地址专项验收：34 通过 / 0 失败，共 34 项
+🎉 地址刷新专项全部通过

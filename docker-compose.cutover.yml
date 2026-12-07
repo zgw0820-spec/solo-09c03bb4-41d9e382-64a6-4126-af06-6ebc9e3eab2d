@@ -1,0 +1,32 @@
+# 本地/Docker 环境「回声端更换 IPv4」演练的 Compose 覆盖文件。
+#
+# 基础栈仍是 docker-compose.yml（四个服务，echo 用动态 IP）。本覆盖做两件事：
+#   1. 给默认网络固定子网 172.31.88.0/24，并把 echo 固定在旧地址 172.31.88.10，
+#      使换址前后的 IP 可核对、可复现；
+#   2. 网络显式命名为 udp-cutover-drill_net，供 scripts/cutover_docker_swap.sh
+#      用 `docker run --ip 172.31.88.11 --network-alias echo` 拉起新回声。
+#
+# 启动：
+#   docker compose -f docker-compose.yml -f docker-compose.cutover.yml up --build
+# 演练中换址（另开终端，页面先开一轮长时序演练，约 5–6s 时执行）：
+#   bash scripts/cutover_docker_swap.sh
+# 收尾：
+#   docker rm -f echo-new-addr
+#   docker compose -f docker-compose.yml -f docker-compose.cutover.yml down
+#
+# 不使用本覆盖时，直接 `docker compose up --build` 也能启动；换址步骤见
+# README「本地换址步骤（Docker Compose）」一节（可用 docker network 查得
+# echo 的当前 IP 后，按同样思路重建回声容器）。
+services:
+  echo:
+    networks:
+      default:
+        ipv4_address: "172.31.88.10"
+
+networks:
+  default:
+    name: udp-cutover-drill_net
+    ipam:
+      driver: default
+      config:
+        - subnet: "172.31.88.0/24"

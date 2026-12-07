@@ -184,6 +184,29 @@ async def list_runs() -> dict[str, Any]:
     return {"runs": manager.summary(), "active_id": manager.active_id}
 
 
+@app.get("/api/forwarder_status")
+async def forwarder_status() -> dict[str, Any]:
+    """汇总两路转发器的回声地址解析状态（供原网页展示换址传播过程）。
+
+    控制面不可达时对应一路返回 ``ok=false`` 与错误，不影响页面与演练 API。
+    """
+
+    async def one(label: str, ctrl_url: str) -> dict[str, Any]:
+        try:
+            data = await asyncio.to_thread(
+                control.get_json, ctrl_url.rstrip("/") + "/resolution", 2.5
+            )
+            return {"label": label, "ok": True, "resolution": data.get("resolution")}
+        except Exception as exc:  # noqa: BLE001 - 状态面板必须容错
+            return {"label": label, "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+
+    old, new = await asyncio.gather(
+        one("old", FWD_OLD_CTRL), one("new", FWD_NEW_CTRL)
+    )
+    return {"old": old, "new": new}
+
+
 @app.post("/api/runs", status_code=201)
 async def create_run(req: RunRequest) -> dict[str, str]:
     if manager.active_id is not None:

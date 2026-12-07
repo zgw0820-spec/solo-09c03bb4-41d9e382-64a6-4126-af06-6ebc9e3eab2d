@@ -5,13 +5,24 @@
 2. 原样转发给同一个 UDP 回声端；
 3. 收到回声端的回包后，按包内编号找到发起方地址并转回。
 
+回声端地址更新（本次修复的核心）
+--------------------------------
+回声端主机名不再只在启动时解析一次：``EchoAddressWatcher`` 按可配置间隔
+（``--echo-resolve-interval`` / 环境变量 ``ECHO_RESOLVE_INTERVAL``，默认 3s）
+周期重解析；单次解析超时（``--echo-resolve-timeout`` /
+``ECHO_RESOLVE_TIMEOUT``，默认 2s）。DNS 慢或暂时失败时粘滞最近一次成功
+地址继续发包；解析到新 IPv4 后，**仅后续探测**改走新址，已转发的探测不
+重发。所有曾解析到的地址（含旧址）都在 ``known`` 集合中，因此换址瞬间
+旧址在途的回声回包仍按包内原编号经 ``pending`` 表转回网页，由引擎按原
+编号与原时限结算。转发器进程与正在进行的演练均无需重启。
+
 故障注入（由网页后端在每次演练前通过控制 HTTP 下发，演练后复位）：
 - ``latency_ms`` + ``latency_seqs``：对指定编号的“回包转发”附加延迟，
   用来模拟旧路慢回（延迟超过单包等待时限即被判超时）；
 - ``drop_seqs`` / ``drop_first_n``：直接丢弃指定探测包，
   用来模拟新路短时丢包（回声端收不到，发起方按超时判定）。
 
-控制端口仅暴露在 Compose 内网，不发布到宿主机。
+控制端口仅暴露在 Compose 内网，不发布到宿主机（本机验收脚本经回环直连）。
 """
 
 from __future__ import annotations
@@ -19,13 +30,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import socket
+import os
 import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+from .address_watch import EchoAddressState, EchoAddressWatcher, positive_float
 from .protocol import decode_probe
 
 
@@ -58,6 +70,8 @@ class FaultState:
         self.delayed_relayed = 0
         self.dropped = 0
         self.orphan_replies = 0
+        # 收到但来源地址不在“已知回声地址集”的回包数（换址/异常排障用）。
+        self.unknown_source_replies = 0
 
     def snapshot(self) -> FaultConfig:
         with self._lock:
@@ -91,6 +105,7 @@ class FaultState:
                 "delayed_relayed": self.delayed_relayed,
                 "dropped": self.dropped,
                 "orphan_replies": self.orphan_replies,
+                "unknown_source_replies": self.unknown_source_replies,
                 "drop_first_n_seen": self.first_n_seen,
             }
 
@@ -111,14 +126,12 @@ class RelayProtocol(asyncio.DatagramProtocol):
     def __init__(
         self,
         name: str,
-        echo_addrs: set[tuple[str, int]],
-        echo_addr: tuple[str, int],
+        addr_state: EchoAddressState,
         state: FaultState,
         loop: asyncio.AbstractEventLoop,
     ) -> None:
         self.name = name
-        self.echo_addrs = echo_addrs
-        self.echo_addr = echo_addr
+        self.addr_state = addr_state
         self.state = state
         self.loop = loop
         self.transport: asyncio.DatagramTransport | None = None
@@ -128,13 +141,16 @@ class RelayProtocol(asyncio.DatagramProtocol):
     def connection_made(self, transport: asyncio.BaseTransport) -> None:  # type: ignore[override]
         self.transport = transport  # type: ignore[assignment]
         print(
-            f"[fwd-{self.name}] relay socket up, echo={self.echo_addr}, "
-            f"echo_route_addrs={sorted(self.echo_addrs)}",
+            f"[fwd-{self.name}] relay socket up, echo={self.addr_state.host}:"
+            f"{self.addr_state.port} current={self.addr_state.current} "
+            f"known={sorted(self.addr_state.known)}",
             flush=True,
         )
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:  # type: ignore[override]
-        if addr in self.echo_addrs:
+        # 来源属于“任意一次成功解析到的回声地址”（含已更换的旧址）即按回包处理；
+        # 这样换址后旧址在途回包不会被误判成新探测。
+        if self.addr_state.is_known(addr):
             self._on_echo_reply(data, addr)
         else:
             self._on_probe(data, addr)
@@ -157,20 +173,34 @@ class RelayProtocol(asyncio.DatagramProtocol):
 
         if self.transport is None:
             return
-        self.transport.sendto(data, self.echo_addr)
+        # 每一笔探测只在到达时按“当前最新成功地址”发送一次；
+        # 地址切换不触发任何重发，已转发的探测保持原去向。
+        target = self.addr_state.current
+        if target is None:
+            # 启动后首轮解析尚未成功（DNS 暂时不可用）：不丢弃登记，
+            # 下一笔探测会使用粘滞/新解析地址；本笔无法发送，由引擎超时判定。
+            print(
+                f"[fwd-{self.name}] seq={seq} 暂无可用回声地址（等待首次解析），"
+                f"本笔不发送",
+                flush=True,
+            )
+            return
+        self.transport.sendto(data, target)
+        self.addr_state.note_forward(target)
         self.state.bump("forwarded")
+        target_tag = f"-> echo {target[0]}:{target[1]}"
         if cfg.latency_ms:
             match = cfg.latency_seqs is None or (seq is not None and seq in cfg.latency_seqs)
             if match:
                 print(
-                    f"[fwd-{self.name}] forward seq={seq} -> echo "
+                    f"[fwd-{self.name}] forward seq={seq} {target_tag} "
                     f"(reply delay {cfg.latency_ms}ms)",
                     flush=True,
                 )
             else:
-                print(f"[fwd-{self.name}] forward seq={seq} -> echo", flush=True)
+                print(f"[fwd-{self.name}] forward seq={seq} {target_tag}", flush=True)
         else:
-            print(f"[fwd-{self.name}] forward seq={seq} -> echo", flush=True)
+            print(f"[fwd-{self.name}] forward seq={seq} {target_tag}", flush=True)
 
     def _is_dropped(self, cfg: FaultConfig, seq: int | None) -> bool:
         if seq is not None and cfg.drop_seqs and seq in cfg.drop_seqs:
@@ -230,7 +260,13 @@ class RelayProtocol(asyncio.DatagramProtocol):
             self.pending.pop(seq, None)
 
 
-def start_control_http(name: str, port: int, state: FaultState) -> ThreadingHTTPServer:
+def start_control_http(
+    name: str,
+    port: int,
+    state: FaultState,
+    watcher: EchoAddressWatcher | None = None,
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
             return
@@ -243,36 +279,83 @@ def start_control_http(name: str, port: int, state: FaultState) -> ThreadingHTTP
             self.end_headers()
             self.wfile.write(raw)
 
-        def do_GET(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0].rstrip("/")
-            if path in ("/health", ""):
-                self._json(
-                    200,
-                    {"ok": True, "service": "forwarder", "name": name,
-                     "fault": state.snapshot().public(), "stats": state.stats()},
-                )
-            elif path == "/stats":
-                self._json(200, {"ok": True, "name": name, "stats": state.stats()})
-            else:
-                self._json(404, {"ok": False, "error": "not found"})
-
-        def do_POST(self) -> None:  # noqa: N802
-            path = self.path.split("?", 1)[0].rstrip("/")
+        def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw_body = self.rfile.read(length) if length else b"{}"
             try:
                 payload = json.loads(raw_body.decode("utf-8") or "{}")
             except json.JSONDecodeError:
+                return {"__invalid_json__": True}
+            return payload if isinstance(payload, dict) else {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0].rstrip("/")
+            resolution = watcher.snapshot() if watcher is not None else None
+            if path in ("/health", ""):
+                self._json(
+                    200,
+                    {"ok": True, "service": "forwarder", "name": name,
+                     "fault": state.snapshot().public(), "stats": state.stats(),
+                     "resolution": resolution},
+                )
+            elif path == "/stats":
+                self._json(200, {"ok": True, "name": name, "stats": state.stats(),
+                                 "resolution": resolution})
+            elif path == "/resolution":
+                if watcher is None:
+                    self._json(404, {"ok": False, "error": "resolution watcher disabled"})
+                else:
+                    self._json(200, {"ok": True, "name": name, "resolution": resolution})
+            else:
+                self._json(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = self.path.split("?", 1)[0].rstrip("/")
+            payload = self._read_json()
+            if payload.get("__invalid_json__"):
                 self._json(400, {"ok": False, "error": "invalid JSON"})
                 return
             if path == "/fault":
-                cfg = state.apply(payload if isinstance(payload, dict) else {})
+                cfg = state.apply(payload)
                 print(f"[fwd-{name}] fault config -> {cfg.public()}", flush=True)
                 self._json(200, {"ok": True, "name": name, "fault": cfg.public()})
             elif path == "/reset":
                 cfg = state.reset()
                 print(f"[fwd-{name}] fault reset", flush=True)
                 self._json(200, {"ok": True, "name": name, "fault": cfg.public()})
+            elif path == "/resolve":
+                if watcher is None or loop is None:
+                    self._json(404, {"ok": False, "error": "resolution watcher disabled"})
+                    return
+                # 在事件循环线程内同步执行一轮刷新并等待结果，便于换址脚本
+                # 调用后立刻拿到新地址；周期任务自身的锁会串行化并发刷新。
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(watcher.refresh(), loop)
+                    snap = fut.result(timeout=watcher.resolve_timeout_s + 3.0)
+                except Exception as exc:  # noqa: BLE001
+                    self._json(504, {"ok": False, "error": f"refresh failed: {exc}"})
+                    return
+                print(f"[fwd-{name}] manual resolve -> current={snap['current']} "
+                      f"changes={snap['change_count']}", flush=True)
+                self._json(200, {"ok": True, "name": name, "resolution": snap})
+            elif path == "/resolution-config":
+                if watcher is None:
+                    self._json(404, {"ok": False, "error": "resolution watcher disabled"})
+                    return
+                if "interval_s" not in payload:
+                    self._json(400, {"ok": False, "error": "缺少 interval_s"})
+                    return
+                try:
+                    new_interval = positive_float(
+                        payload.get("interval_s"), minimum=0.1, maximum=3600.0
+                    )
+                except ValueError as exc:
+                    self._json(400, {"ok": False, "error": str(exc)})
+                    return
+                actual = watcher.set_interval(new_interval)
+                print(f"[fwd-{name}] resolve interval -> {actual:g}s", flush=True)
+                self._json(200, {"ok": True, "name": name,
+                                 "resolution": watcher.snapshot()})
             else:
                 self._json(404, {"ok": False, "error": "not found"})
 
@@ -282,32 +365,43 @@ def start_control_http(name: str, port: int, state: FaultState) -> ThreadingHTTP
     return server
 
 
-async def resolve_echo_addrs(host: str, port: int) -> set[tuple[str, int]]:
-    loop = asyncio.get_running_loop()
-    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
-    addrs: set[tuple[str, int]] = set()
-    for _family, socktype, _proto, _canon, sockaddr in infos:
-        if socktype == socket.SOCK_DGRAM:
-            addrs.add((sockaddr[0], port))
-    if not addrs:  # 兜底
-        addrs.add((host, port))
-    return addrs
-
-
 async def run_async(args: argparse.Namespace) -> None:
     state = FaultState()
-    control = start_control_http(args.name, args.control_port, state)
-    echo_addrs = await resolve_echo_addrs(args.echo_host, args.echo_port)
-    echo_addr = sorted(echo_addrs)[0]
-
     loop = asyncio.get_running_loop()
+
+    def _on_change(old: tuple[str, int] | None, new: tuple[str, int]) -> None:
+        print(
+            f"[fwd-{args.name}] *** echo address changed: {old[0] if old else None}:"
+            f"{old[1] if old else '?'} -> {new[0]}:{new[1]}；"
+            f"后续探测改走新址，已转发探测不重发，旧址在途回包按原编号结算 ***",
+            flush=True,
+        )
+
+    watcher = EchoAddressWatcher(
+        host=args.echo_host,
+        port=args.echo_port,
+        interval_s=args.echo_resolve_interval,
+        resolve_timeout_s=args.echo_resolve_timeout,
+        loop=loop,
+        on_change=_on_change,
+    )
+    control = start_control_http(args.name, args.control_port, state, watcher, loop)
+
+    # 启动前先解析一次，拿到初始地址再挂数据面 socket；失败也不退出，
+    # 由后台周期刷新按间隔重试（期间到达的探测按无可用地址处理，引擎超时）。
+    await watcher.refresh()
+    watcher.start_periodic()
+
     await loop.create_datagram_endpoint(
-        lambda: RelayProtocol(args.name, echo_addrs, echo_addr, state, loop),
+        lambda: RelayProtocol(args.name, watcher.state, state, loop),
         local_addr=("0.0.0.0", args.listen_port),
     )
     print(
         f"[fwd-{args.name}] listening UDP 0.0.0.0:{args.listen_port} -> "
-        f"echo {args.echo_host}:{args.echo_port} ; control HTTP :{args.control_port}",
+        f"echo {args.echo_host}:{args.echo_port} "
+        f"(resolve interval={args.echo_resolve_interval:g}s, "
+        f"timeout={args.echo_resolve_timeout:g}s, current={watcher.state.current}) ; "
+        f"control HTTP :{args.control_port}",
         flush=True,
     )
     try:
@@ -315,16 +409,41 @@ async def run_async(args: argparse.Namespace) -> None:
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        await watcher.stop()
         control.shutdown()
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return positive_float(raw, minimum=0.1, maximum=3600.0, default=default)
+    except ValueError:
+        return default
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="UDP probe forwarder with fault injection")
     p.add_argument("--name", required=True, choices=["old", "new"])
     p.add_argument("--listen-port", type=int, default=9101)
-    p.add_argument("--echo-host", default="echo")
-    p.add_argument("--echo-port", type=int, default=9000)
+    p.add_argument("--echo-host", default=os.environ.get("ECHO_HOST", "echo"))
+    p.add_argument("--echo-port", type=int,
+                   default=int(os.environ.get("ECHO_PORT", "9000") or 9000))
     p.add_argument("--control-port", type=int, default=8081)
+    p.add_argument(
+        "--echo-resolve-interval",
+        type=float,
+        default=_env_float("ECHO_RESOLVE_INTERVAL", 3.0),
+        help="回声端地址重新解析间隔（秒），默认 3；也可用环境变量 "
+             "ECHO_RESOLVE_INTERVAL 配置，运行中可经 POST /resolution-config 调整",
+    )
+    p.add_argument(
+        "--echo-resolve-timeout",
+        type=float,
+        default=_env_float("ECHO_RESOLVE_TIMEOUT", 2.0),
+        help="单次 DNS 解析超时（秒），默认 2；也可用 ECHO_RESOLVE_TIMEOUT 配置",
+    )
     return p
 
 

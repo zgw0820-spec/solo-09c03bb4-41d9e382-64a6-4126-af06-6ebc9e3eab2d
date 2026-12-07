@@ -41,7 +41,15 @@ services:
     command:
       ["python", "-m", "app.forwarder", "--name", "old",
        "--listen-port", "9101", "--echo-host", "echo", "--echo-port", "9000",
-       "--control-port", "8081"]
+       "--control-port", "8081",
+       "--echo-resolve-interval", "${ECHO_RESOLVE_INTERVAL:-2}",
+       "--echo-resolve-timeout", "${ECHO_RESOLVE_TIMEOUT:-2}"]
+    environment:
+      # 回声端 IPv4 换址后，转发器按此间隔重解析 Docker 内嵌 DNS（秒）；
+      # DNS 慢/失败时粘滞最近一次成功地址继续发包。可用宿主 .env 或
+      # ECHO_RESOLVE_INTERVAL=5 docker compose up 覆盖，无需改镜像。
+      ECHO_RESOLVE_INTERVAL: "${ECHO_RESOLVE_INTERVAL:-2}"
+      ECHO_RESOLVE_TIMEOUT: "${ECHO_RESOLVE_TIMEOUT:-2}"
     expose:
       - "9101/udp"
       - "8081/tcp"
@@ -67,7 +75,12 @@ services:
     command:
       ["python", "-m", "app.forwarder", "--name", "new",
        "--listen-port", "9102", "--echo-host", "echo", "--echo-port", "9000",
-       "--control-port", "8082"]
+       "--control-port", "8082",
+       "--echo-resolve-interval", "${ECHO_RESOLVE_INTERVAL:-2}",
+       "--echo-resolve-timeout", "${ECHO_RESOLVE_TIMEOUT:-2}"]
+    environment:
+      ECHO_RESOLVE_INTERVAL: "${ECHO_RESOLVE_INTERVAL:-2}"
+      ECHO_RESOLVE_TIMEOUT: "${ECHO_RESOLVE_TIMEOUT:-2}"
     expose:
       - "9102/udp"
       - "8082/tcp"

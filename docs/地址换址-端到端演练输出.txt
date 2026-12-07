@@ -1,0 +1,124 @@
+============================================================
+证据：换址演练端到端核验（API 驱动同一轮 run，2026-12-07）
+栈：bash scripts/cutover_local.sh（旧回声 127.0.0.1:9000 + 新回声 127.0.0.2:9000，
+    转发器经 scripts/addr_shim/sitecustomize 脚本化 DNS A 记录，间隔 1s）
+命令：/tmp/drillvenv/bin/python scripts/cutover_demo.py
+换址动作：bash scripts/cutover_swap.sh new（#12 发出后触发）
+============================================================
+== 换址演练端到端核验（web=http://127.0.0.1:8000） ==
+[demo] 转发器 forwarded 基线: {'old': 8, 'new': 24}
+[demo] 演练已启动 run=run-1207-105241-7652a7；等待 #12 发出后执行换址
+[demo] #12 已于 t=5500ms 发出，执行换址动作…
+[demo] 换址命令结束 rc=0，耗时 1.4s
+
+[demo] 终态 state=done elapsed=15550ms
+
+[demo] 恢复时间线（#9 起为新路；★=换址窗口附近）
+    # 8 old t=  3500ms ok       RTT=1.0ms
+    # 9 new t=  4000ms ok       RTT=0.0ms
+    #10 new t=  4501ms ok       RTT=0.0ms
+    #11 new t=  5000ms ok       RTT=1.0ms
+  ★ #12 new t=  5500ms ok       RTT=1.0ms
+  ★ #13 new t=  6000ms timeout  wait
+  ★ #14 new t=  6500ms timeout  wait
+  ★ #15 new t=  7001ms ok       RTT=1.0ms
+  ★ #16 new t=  7500ms ok       RTT=0.0ms
+  ★ #17 new t=  8000ms ok       RTT=0.0ms
+  ★ #18 new t=  8501ms ok       RTT=0.0ms
+    #19 new t=  9000ms ok       RTT=1.0ms
+    #20 new t=  9500ms ok       RTT=1.0ms
+    #21 new t= 10000ms ok       RTT=0.0ms
+    #22 new t= 10500ms ok       RTT=1.0ms
+    #23 new t= 11001ms ok       RTT=0.0ms
+    #24 new t= 11500ms ok       RTT=0.0ms
+    #25 new t= 12000ms ok       RTT=1.0ms
+    #26 new t= 12501ms ok       RTT=0.0ms
+    #27 new t= 13000ms ok       RTT=1.0ms
+    #28 new t= 13500ms ok       RTT=0.0ms
+    #29 new t= 14000ms ok       RTT=0.0ms
+    #30 new t= 14500ms ok       RTT=0.0ms
+    #31 new t= 15000ms ok       RTT=1.0ms
+    #32 new t= 15500ms ok       RTT=0.0ms
+
+[demo] 断言
+  [PASS] 演练正常完成 state=done — done
+  [PASS] run id 全程唯一（页面轮询的同一轮）
+  [PASS] 排期参数未被改动（切换 4s/总时长 20s/间隔 500ms）
+  [PASS] 换址黑洞窗口出现超时探测（#13–#18 内至少 1 笔） — timeout seqs=13,14
+  [PASS] 同轮在超时之后仍有成功探测（恢复，且不重发旧包） — later ok seqs=15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32
+  [PASS] 新路统计：24 笔发送且 ≥20 笔时限内成功 — {'sent': 24, 'ok': 22, 'failed': 2, 'timeout': 2, 'rtt_min_ms': 0.0, 'rtt_avg_ms': 0.4, 'rtt_max_ms': 1.0}
+  [PASS] 断流判定规则照旧：verdict=confirmed 且旧末 #8 / 新首 #9 — verdict=confirmed old={'seq': 8, 'path': 'old', 'send_rel_ms': 3500, 'send_wall': '10:52:44.505', 'rtt_ms': 1.0} new={'seq': 9, 'path': 'new', 'send_rel_ms': 4000, 'send_wall': '10:52:45.004', 'rtt_ms': 0.0} gap=500
+  [PASS] GET /api/forwarder_status 200
+  [PASS] old 转发器控制面可达
+  [PASS] old 当前地址已切到新址 127.0.0.2:9000 — 127.0.0.2:9000
+  [PASS] old change_count≥1 且 known 含旧址 127.0.0.1:9000 — changes=3 known=['127.0.0.1:9000', '127.0.0.2:9000']
+  [PASS] new 转发器控制面可达
+  [PASS] new 当前地址已切到新址 127.0.0.2:9000 — 127.0.0.2:9000
+  [PASS] new change_count≥1 且 known 含旧址 127.0.0.1:9000 — changes=3 known=['127.0.0.1:9000', '127.0.0.2:9000']
+  [PASS] 换址所在的新路转发器(8082) 分桶同时记录旧址/新址去向 — {'127.0.0.1:9000': 14, '127.0.0.2:9000': 34}
+  [PASS] fwd-old 本轮 forwarded 增量=8 与引擎old路发送数 8 一致（每笔恰好转发一次） — http=200 total=16 baseline=8
+  [PASS] fwd-new 本轮 forwarded 增量=24 与引擎new路发送数 24 一致（每笔恰好转发一次） — http=200 total=48 baseline=24
+  [PASS] 直连 fwd-old :8081/resolution 200
+  [PASS] 直连 fwd-new :8082/resolution 200
+
+[demo] 报告已写入 /tmp/cutover-demo/report.json
+================================================================
+换址核验结果：19 通过 / 0 失败，共 19 项
+🎉 同一轮探测在换址后恢复，地址更新修复端到端核验通过
+
+
+------------------------------------------------------------
+附：换址脚本自身输出（含两路 /resolution 快照）
+------------------------------------------------------------
+[cutover-swap] 模拟旧回声实例（127.0.0.1:9000）停止
+[cutover-swap] 旧回声进程 pid=521 已停止（旧址 127.0.0.1 不再应答）
+[cutover-swap] 旧址不可达窗口 1.2s（转发器仍按最近成功解析 127.0.0.1 发包）…
+[cutover-swap] DNS A 记录切换：echo-cutover -> 127.0.0.2
+[cutover-swap] 已通知 fwd ctrl :8081 立即重解析
+[cutover-swap] 已通知 fwd ctrl :8082 立即重解析
+[cutover-swap] 换址完成：后续探测将走 127.0.0.2:9000（新回声实例常驻）；已转发探测不重发
+----- fwd ctrl :8081 /resolution -----
+{
+  "current": "127.0.0.2:9000",
+  "known_addrs": [
+    "127.0.0.1:9000",
+    "127.0.0.2:9000"
+  ],
+  "interval_s": 1.0,
+  "change_count": 3,
+  "resolve_failures": 0,
+  "last_error": null,
+  "last_change": {
+    "at_wall": "2026-12-07 10:52:47",
+    "from": "127.0.0.1:9000",
+    "to": "127.0.0.2:9000",
+    "change_no": 3
+  },
+  "forwarded_by_addr": {
+    "127.0.0.1:9000": 16
+  }
+}
+----- fwd ctrl :8082 /resolution -----
+{
+  "current": "127.0.0.2:9000",
+  "known_addrs": [
+    "127.0.0.1:9000",
+    "127.0.0.2:9000"
+  ],
+  "interval_s": 1.0,
+  "change_count": 3,
+  "resolve_failures": 0,
+  "last_error": null,
+  "last_change": {
+    "at_wall": "2026-12-07 10:52:47",
+    "from": "127.0.0.1:9000",
+    "to": "127.0.0.2:9000",
+    "change_no": 3
+  },
+  "forwarded_by_addr": {
+    "127.0.0.1:9000": 14,
+    "127.0.0.2:9000": 17
+  }
+}
+
+[stderr]

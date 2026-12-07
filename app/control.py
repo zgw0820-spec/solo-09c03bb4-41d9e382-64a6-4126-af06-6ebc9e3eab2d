@@ -24,6 +24,17 @@ def post_json(url: str, payload: dict[str, Any], timeout: float = 3.0) -> dict[s
         raise RuntimeError(f"转发器控制请求失败 {url}: {exc}") from exc
 
 
+def get_json(url: str, timeout: float = 3.0) -> dict[str, Any]:
+    """GET 一个控制面 JSON 端点（标准库 urllib，在线程中调用）。"""
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"转发器控制请求失败 {url}: {exc}") from exc
+
+
 def reset_fault(base_url: str, timeout: float = 2.0) -> None:
     """演练结束后尽力复位；失败不影响结果返回。"""
     body = b"{}"
